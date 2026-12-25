@@ -1,0 +1,17 @@
+.env
+*.jks
+*.keystore
+key.properties
+
+# Python Virtual Environment & Cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+backend/ml/*.pkl
+
+# Flutter / Android
+mobile/.dart_tool/
+mobile/build/
+mobile/.flutter-plugins-dependencies
+mobile/android/.gradle/
