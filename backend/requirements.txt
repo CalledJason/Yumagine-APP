@@ -8,3 +8,4 @@ pandas
 scikit-learn
 lightgbm
 joblib
+supabase>=2.34.3,<3.0
