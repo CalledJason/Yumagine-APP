@@ -15,3 +15,7 @@ mobile/.dart_tool/
 mobile/build/
 mobile/.flutter-plugins-dependencies
 mobile/android/.gradle/
+
+backend/ml/data/
+backend/ml/*.csv
+backend/ml/*.joblib
