@@ -138,3 +138,36 @@ CREATE POLICY "own_shopping_list_all" ON public.shopping_list_items
 -- Laporan AI: user login / anonymous auth boleh kirim, tapi tidak bisa intip laporan orang lain
 CREATE POLICY "insert_ai_report" ON public.ai_reports
     FOR INSERT TO authenticated WITH CHECK (user_id IS NULL OR auth.uid() = user_id);
+
+
+
+-- Akses baca publik untuk katalog & harga (tidak bisa diubah oleh client)
+GRANT SELECT ON TABLE
+    public.commodities,
+    public.ingredient_units,
+    public.daily_prices,
+    public.price_forecasts
+TO anon, authenticated;
+
+-- Akses data pribadi untuk user login & anonymous auth (dibatasi oleh RLS per uid)
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+    public.user_profiles,
+    public.shopping_list_items
+TO authenticated;
+
+-- User hanya boleh mengirim laporan AI (tidak bisa membaca laporan user lain)
+GRANT INSERT ON TABLE public.ai_reports TO authenticated;
+
+-- Akses penuh khusus backend FastAPI (sb_secret_... / service_role)
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+    public.commodities,
+    public.ingredient_units,
+    public.daily_prices,
+    public.price_forecasts,
+    public.user_profiles,
+    public.shopping_list_items,
+    public.ai_reports
+TO service_role;
+
+-- Izin sequence untuk tabel dengan kolom BIGSERIAL (upsert harga & prediksi)
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
