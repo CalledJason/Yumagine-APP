@@ -1,5 +1,7 @@
-from pydantic import BaseModel, Field
 from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, Field
 
 
 class RecipeRequest(BaseModel):
@@ -15,8 +17,9 @@ class RecipeRequest(BaseModel):
     region_slug: str = Field(default="jatim_provinsi", min_length=1, max_length=64)
 
 
+# Skema ketat yang dikembalikan langsung oleh Gemini API
 class IngredientItem(BaseModel):
-    komoditas_id: str  # Diselaraskan dengan ID tabel harga saat masuk fase DB
+    komoditas_id: str
     nama_tampil: str
     jumlah: float = Field(gt=0)
     satuan: str
@@ -88,6 +91,12 @@ class CommodityItemResponse(BaseModel):
     prediksi_7_hari: PriceForecastInfo | None = None
 
 
+class CommodityPricePoint(BaseModel):
+    price_date: str
+    price_idr: int
+    source: str
+
+
 class AiReportRequest(BaseModel):
     recipe_title: str = Field(min_length=1, max_length=200)
     reason: Literal[
@@ -104,3 +113,73 @@ class AiReportRequest(BaseModel):
 class AiReportResponse(BaseModel):
     id: str
     status: str
+
+
+# --- Profil Pengguna ---
+class UserProfileResponse(BaseModel):
+    id: str
+    display_name: str | None = None
+    daily_budget_idr: int
+    allergens: list[str]
+    cooking_tools: list[str]
+    region_slug: str
+    updated_at: str
+
+
+class UserProfileUpdate(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=100)
+    daily_budget_idr: int | None = Field(default=None, gt=0, le=10_000_000)
+    allergens: list[str] | None = None
+    cooking_tools: list[str] | None = None
+    region_slug: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+# --- Daftar Belanja ---
+class ShoppingListItemCreate(BaseModel):
+    recipe_title: str = Field(min_length=1, max_length=200)
+    commodity_id: str | None = Field(default=None, max_length=100)
+    display_name: str = Field(min_length=1, max_length=150)
+    quantity: float = Field(gt=0)
+    unit: str = Field(min_length=1, max_length=50)
+    estimated_cost_idr: int = Field(ge=0)
+    is_in_fridge: bool = False
+
+
+class ShoppingListFromRecipeRequest(BaseModel):
+    recipe_title: str = Field(min_length=1, max_length=200)
+    items: list[ShoppingListItemCreate] = Field(min_length=1)
+    include_in_fridge: bool = False
+
+
+class ShoppingListItemUpdate(BaseModel):
+    is_in_fridge: bool | None = None
+    is_checked_bought: bool | None = None
+    quantity: float | None = Field(default=None, gt=0)
+    estimated_cost_idr: int | None = Field(default=None, ge=0)
+
+
+class ShoppingListItemResponse(BaseModel):
+    id: UUID
+    recipe_title: str
+    commodity_id: str | None = None
+    display_name: str
+    quantity: float
+    unit: str
+    estimated_cost_idr: int
+    is_in_fridge: bool
+    is_checked_bought: bool
+    created_at: str
+
+
+class ShoppingListSummaryResponse(BaseModel):
+    items: list[ShoppingListItemResponse]
+    total_items: int
+    bought_items: int
+    total_estimated_cost_idr: int
+    total_remaining_cost_idr: int
+
+
+# --- Hapus Akun ---
+class DeleteAccountResponse(BaseModel):
+    deleted: bool
+    message: str

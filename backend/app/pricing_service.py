@@ -1,6 +1,7 @@
 import time
 from typing import Any
-from .db import get_supabase
+
+from .db import get_conn
 from .schemas import RecipeOutput
 
 SOURCE_LABELS = {
@@ -22,7 +23,7 @@ UNIT_ALIASES = {
     "scht": "sachet",
 }
 
-TREND_TRESHOLD = 0.01
+TREND_THRESHOLD = 0.01  # +-1% dianggap stabil (selaras dengan train_lightgbm.py)
 CACHE_TTL_SECONDS = 300
 
 _CATALOG_CACHE: dict[str, tuple[float, tuple]] = {}
@@ -47,83 +48,76 @@ def load_catalog(region_slug: str = "jatim_provinsi", use_cache: bool = True):
         if now - cached_at < CACHE_TTL_SECONDS:
             return payload
 
-    sb = get_supabase()
-    commodities: dict[str, dict[str, Any]] = {
-        row["id"]: row
-        for row in sb.table("commodities")
-        .select(
-            "id, display_name, category, market_unit, min_buy_qty, "
-            "min_buy_unit, allergen_tags, default_price_idr"
-        )
-        .eq("is_active", True)
-        .execute()
-        .data
-    }
+    with get_conn() as conn:
+        commodity_rows = conn.execute(
+            """
+            SELECT id, display_name, category, market_unit, min_buy_qty,
+                   min_buy_unit, allergen_tags, default_price_idr
+            FROM public.commodities
+            WHERE is_active = TRUE
+            """
+        ).fetchall()
+        commodities: dict[str, dict[str, Any]] = {
+            row["id"]: row for row in commodity_rows
+        }
 
-    units: dict[tuple[str, str], float] = {}
-    allowed_units_map: dict[str, list[str]] = {}
-    for row in (
-        sb.table("ingredient_units")
-        .select("commodity_id, recipe_unit, market_unit_factor")
-        .execute()
-        .data
-    ):
-        cid = row["commodity_id"]
-        unit_key = str(row["recipe_unit"]).strip().lower()
-        units[(cid, unit_key)] = float(row["market_unit_factor"])
-        allowed_units_map.setdefault(cid, []).append(unit_key)
+        unit_rows = conn.execute(
+            """
+            SELECT commodity_id, recipe_unit, market_unit_factor
+            FROM public.ingredient_units
+            """
+        ).fetchall()
+        units: dict[tuple[str, str], float] = {}
+        allowed_units_map: dict[str, list[str]] = {}
+        for row in unit_rows:
+            cid = row["commodity_id"]
+            unit_key = str(row["recipe_unit"]).strip().lower()
+            units[(cid, unit_key)] = float(row["market_unit_factor"])
+            allowed_units_map.setdefault(cid, []).append(unit_key)
+        for cid in allowed_units_map:
+            allowed_units_map[cid].sort()
 
-
-    for cid in allowed_units_map:
-        allowed_units_map[cid].sort()
-
-    # Ambil harga terbaru beserta kolom source per komoditas
-    latest_prices: dict[str, tuple[int, str, str]] = {}
-    price_rows = (
-        sb.table("daily_prices")
-        .select("commodity_id, price_idr, price_date, source")
-        .eq("region_slug", region_slug)
-        .order("price_date", desc=True)
-        .limit(500)
-        .execute()
-        .data
-    )
-    for row in price_rows:
-        cid = row["commodity_id"]
-        if cid not in latest_prices:
-            latest_prices[cid] = (
+        price_rows = conn.execute(
+            """
+            SELECT DISTINCT ON (commodity_id)
+                   commodity_id, price_idr, price_date::text, source
+            FROM public.daily_prices
+            WHERE region_slug = %s
+            ORDER BY commodity_id, price_date DESC
+            """,
+            (region_slug,),
+        ).fetchall()
+        latest_prices: dict[str, tuple[int, str, str]] = {
+            row["commodity_id"]: (
                 int(row["price_idr"]),
-                str(row["price_date"]),
-                str(row.get("source") or "estimasi_default"),
+                row["price_date"],
+                str(row["source"] or "estimasi_default"),
             )
+            for row in price_rows
+        }
 
-    # Ambil prediksi 7 hari terbaru per komoditas
-    latest_forecasts: dict[str, dict[str, Any]] = {}
-    forecast_rows = (
-        sb.table("price_forecasts")
-        .select(
-            "commodity_id, forecast_date, target_horizon_days, "
-            "predicted_delta_pct, predicted_price_idr, model_version"
-        )
-        .eq("region_slug", region_slug)
-        .eq("target_horizon_days", 7)
-        .order("forecast_date", desc=True)
-        .limit(200)
-        .execute()
-        .data
-    )
-    for row in forecast_rows:
-        cid = row["commodity_id"]
-        if cid not in latest_forecasts:
-            delta = float(row["predicted_delta_pct"])
-            latest_forecasts[cid] = {
+        forecast_rows = conn.execute(
+            """
+            SELECT DISTINCT ON (commodity_id)
+                   commodity_id, forecast_date::text, target_horizon_days,
+                   predicted_delta_pct, predicted_price_idr, model_version
+            FROM public.price_forecasts
+            WHERE region_slug = %s AND target_horizon_days = 7
+            ORDER BY commodity_id, forecast_date DESC
+            """,
+            (region_slug,),
+        ).fetchall()
+        latest_forecasts: dict[str, dict[str, Any]] = {
+            row["commodity_id"]: {
                 "target_horizon_days": int(row["target_horizon_days"]),
-                "predicted_delta_pct": delta,
+                "predicted_delta_pct": float(row["predicted_delta_pct"]),
                 "predicted_price_idr": int(row["predicted_price_idr"]),
-                "trend": compute_trend(delta),
-                "forecast_date": str(row["forecast_date"]),
+                "trend": compute_trend(float(row["predicted_delta_pct"])),
+                "forecast_date": row["forecast_date"],
                 "model_version": str(row["model_version"]),
             }
+            for row in forecast_rows
+        }
 
     payload = (commodities, units, allowed_units_map, latest_prices, latest_forecasts)
     _CATALOG_CACHE[region_slug] = (now, payload)
@@ -161,7 +155,6 @@ def resolve_owned_ids(
         elif key in by_display_name:
             resolved.add(by_display_name[key])
         else:
-            # Cocokkan substring hanya jika hasilnya unik agar tidak salah menandai ganda
             matches = [cid for name, cid in by_display_name.items() if key in name]
             if len(matches) == 1:
                 resolved.add(matches[0])
@@ -231,12 +224,10 @@ def enrich_and_check_recipe(
         unit_key = UNIT_ALIASES.get(raw_unit, raw_unit)
         meta = commodities.get(cid)
 
-        # 1. Validasi alergen berbasis tag DB (tanpa keyword dictionary statis)
         if meta:
             hit_tags = {t.lower() for t in (meta.get("allergen_tags") or [])} & forbidden
             allergen_violations.update(hit_tags)
 
-        # 2. Harga terbaru
         if cid in latest_prices:
             market_price, price_date, raw_source = latest_prices[cid]
             latest_dates.append(price_date)
@@ -273,7 +264,7 @@ def enrich_and_check_recipe(
                 "komoditas_id": cid,
                 "nama_tampil": item.nama_tampil,
                 "jumlah": item.jumlah,
-                "satuan": item.satuan,
+                "satuan": unit_key,
                 "sudah_ada_di_kulkas": already_owned,
                 "estimasi_biaya_idr": 0 if already_owned else estimated_cost,
                 "biaya_nilai_asli_idr": estimated_cost,
@@ -290,13 +281,13 @@ def enrich_and_check_recipe(
         "jumlah_porsi": jumlah_porsi,
         "alat_wajib": recipe.alat_wajib,
         "bahan": items_out,
-        "alergen_terdeteksi": sorted(set(recipe.alergen_terdeteksi)),
+        "alergen_terdeteksi": recipe.alergen_terdeteksi,
+        "alergen_melanggar_db": sorted(allergen_violations),
         "langkah_masak": recipe.langkah_masak,
         "total_biaya_resep_idr": total_recipe_cost,
+        "biaya_per_porsi_idr": round(total_recipe_cost / max(jumlah_porsi, 1)),
         "total_perlu_dibeli_idr": to_buy_cost,
-        "biaya_per_porsi_idr": round(total_recipe_cost / jumlah_porsi),
         "hemat_kulkas_idr": total_recipe_cost - to_buy_cost,
-        "alergen_melanggar_db": sorted(allergen_violations),
         "budget_rupiah": budget_rupiah,
         "sisa_budget_idr": budget_rupiah - to_buy_cost,
         "melebihi_budget": to_buy_cost > budget_rupiah,

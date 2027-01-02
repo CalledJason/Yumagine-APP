@@ -2,6 +2,7 @@
 *.jks
 *.keystore
 key.properties
+.vscode/
 
 # Python Virtual Environment & Cache
 .venv/
@@ -19,3 +20,8 @@ mobile/android/.gradle/
 backend/ml/data/
 backend/ml/*.csv
 backend/ml/*.joblib
+
+# Firebase service account credentials
+*firebase-adminsdk*.json
+*yumagine-app-firebase-service-account*.json
+*.sql

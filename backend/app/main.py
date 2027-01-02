@@ -1,9 +1,12 @@
 import os
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from psycopg.types.json import Jsonb
 
-from .db import get_supabase
+from .auth import get_optional_user_id
+from .db import close_pool, get_conn
 from .gemini_service import generate_recipe
 from .pricing_service import (
     build_catalog_prompt_lines,
@@ -12,17 +15,26 @@ from .pricing_service import (
     load_catalog,
     resolve_owned_ids,
 )
+from .routers.auth import router as auth_router
+from .routers.user import router as user_router
 from .schemas import (
     AiReportRequest,
     AiReportResponse,
     CommodityItemResponse,
+    CommodityPricePoint,
     RecipeRequest,
     RecommendedRecipeResponse,
 )
 
-app = FastAPI(title="Yumagine API", version="0.2.0")
 
-# Izinkan CORS lokal (Chrome/web dev) atau daftar domain dari env CORS_ORIGINS
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    yield
+    close_pool()
+
+
+app = FastAPI(title="Yumagine API", version="0.3.0", lifespan=lifespan)
+
 raw_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
 if raw_origins:
     app.add_middleware(
@@ -39,25 +51,15 @@ else:
         allow_headers=["*"],
     )
 
-
-def _extract_user_id(authorization: str | None) -> str | None:
-    if not authorization or not authorization.lower().startswith("bearer "):
-        return None
-    token = authorization.split(" ", 1)[1].strip()
-    if not token:
-        return None
-    try:
-        res = get_supabase().auth.get_user(token)
-        return str(res.user.id) if res and res.user else None
-    except Exception:
-        return None
+app.include_router(auth_router)
+app.include_router(user_router)
 
 
 @app.get("/")
 def root():
     return {
         "service": "Yumagine API",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "status": "ok",
         "health": "/health",
         "docs": "/docs",
@@ -66,6 +68,7 @@ def root():
 
 @app.get("/health")
 def health():
+    # Sengaja tanpa query DB agar tidak membangunkan compute Neon dari scale-to-zero
     return {"status": "ok"}
 
 
@@ -76,7 +79,37 @@ def get_commodities(region_slug: str = Query(default="jatim_provinsi", min_lengt
     except Exception as e:
         raise HTTPException(
             status_code=503,
-            detail=f"Gagal memuat katalog komoditas dari Supabase: {e}",
+            detail=f"Gagal memuat katalog komoditas dari database: {e}",
+        )
+
+
+@app.get(
+    "/api/v1/commodities/{commodity_id}/history",
+    response_model=list[CommodityPricePoint],
+)
+def get_commodity_history(
+    commodity_id: str,
+    region_slug: str = Query(default="jatim_provinsi", min_length=1),
+    days: int = Query(default=30, ge=7, le=365),
+):
+    try:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT price_date::text, price_idr, source
+                FROM public.daily_prices
+                WHERE commodity_id = %s AND region_slug = %s
+                ORDER BY price_date DESC
+                LIMIT %s
+                """,
+                (commodity_id.strip().lower(), region_slug, days),
+            ).fetchall()
+        # Urut kronologis (lama -> baru) agar siap langsung dipakai grafik
+        return list(reversed(rows))
+    except Exception as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Gagal memuat riwayat harga: {e}",
         )
 
 
@@ -87,7 +120,7 @@ def recommend_recipe(req: RecipeRequest):
     except Exception as e:
         raise HTTPException(
             status_code=503,
-            detail=f"Gagal memuat data harga dari Supabase: {e}",
+            detail=f"Gagal memuat data harga dari database: {e}",
         )
 
     catalog_guide = build_catalog_prompt_lines(commodities, allowed_units_map)
@@ -139,26 +172,31 @@ def recommend_recipe(req: RecipeRequest):
 @app.post("/api/v1/reports", response_model=AiReportResponse, status_code=201)
 def create_ai_report(
     payload: AiReportRequest,
-    authorization: str | None = Header(default=None),
+    user_id: str | None = Depends(get_optional_user_id),
 ):
-    user_id = _extract_user_id(authorization)
+    snapshot = (
+        Jsonb(payload.recipe_snapshot) if payload.recipe_snapshot is not None else None
+    )
     try:
-        res = (
-            get_supabase()
-            .table("ai_reports")
-            .insert(
-                {
-                    "user_id": user_id,
-                    "recipe_title": payload.recipe_title,
-                    "reason": payload.reason,
-                    "notes": payload.notes,
-                    "recipe_snapshot": payload.recipe_snapshot,
-                }
-            )
-            .execute()
-        )
-        row = res.data[0]
-        return {"id": str(row["id"]), "status": "received"}
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO public.ai_reports (
+                    user_id, recipe_title, reason, notes, recipe_snapshot
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id::text
+                """,
+                (
+                    user_id,
+                    payload.recipe_title,
+                    payload.reason,
+                    payload.notes,
+                    snapshot,
+                ),
+            ).fetchone()
+            conn.commit()
+        return {"id": row["id"], "status": "received"}
     except Exception as e:
         raise HTTPException(
             status_code=503,

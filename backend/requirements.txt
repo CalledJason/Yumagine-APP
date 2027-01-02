@@ -8,4 +8,9 @@ pandas
 scikit-learn
 lightgbm
 joblib
-supabase>=2.34.3,<3.0
+psycopg[binary,pool]>=3.3.11,<4.0
+pyjwt
+pwdlib[argon2]
+sqlalchemy>=2.0.0,<3.0
+alembic>=1.10.0,<2.0
+firebase-admin>=7.0.0,<8.0
